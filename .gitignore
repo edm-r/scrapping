@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.pytest_cache/
+.browser-profile/
+debug_search.html
+venv/
+mar
+TP_Immoweb_FINAL.ipynb
+tp4.ipynb
+TP PYTHON AVANCE M1 IABD.pdf
+immoweb_rentals.csv
+immoweb_rentals.json
