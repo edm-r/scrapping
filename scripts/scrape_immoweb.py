@@ -35,10 +35,38 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--browser-profile-dir", default=None)
     parser.add_argument("--proxy-server", default=None)
     parser.add_argument(
+        "--proxy-list-file",
+        default=None,
+        help="Optional newline-delimited proxy list for rotation/retries.",
+    )
+    parser.add_argument(
         "--manual-unblock-timeout",
         type=int,
         default=0,
         help="Seconds to keep the browser open if Immoweb asks for CAPTCHA/manual verification.",
+    )
+    parser.add_argument(
+        "--scrape-details",
+        action="store_true",
+        help="Visit each classified page and extract full window.classified details.",
+    )
+    parser.add_argument(
+        "--detail-concurrency",
+        type=int,
+        default=2,
+        help="Number of detail tabs to open in parallel when --scrape-details is enabled.",
+    )
+    parser.add_argument(
+        "--detail-wait-seconds",
+        type=float,
+        default=None,
+        help="Override wait time for detail pages.",
+    )
+    parser.add_argument(
+        "--rotate-proxy-every-pages",
+        type=int,
+        default=0,
+        help="Restart the browser with the next proxy every N search pages.",
     )
     parser.add_argument("--output-csv", default="data/raw/immoweb_rentals.csv")
     parser.add_argument("--output-json", default="data/raw/immoweb_rentals.json")
@@ -63,7 +91,15 @@ def main() -> None:
             wait_seconds=args.wait_seconds,
             browser_profile_dir=args.browser_profile_dir,
             proxy_server=args.proxy_server,
+            proxy_list_file=args.proxy_list_file,
             manual_unblock_timeout=args.manual_unblock_timeout,
+            property_types=args.property_types,
+            scrape_details=args.scrape_details,
+            detail_concurrency=args.detail_concurrency,
+            detail_wait_seconds=args.detail_wait_seconds,
+            checkpoint_csv_path=args.output_csv,
+            checkpoint_json_path=args.output_json,
+            rotate_proxy_every_pages=args.rotate_proxy_every_pages,
         )
     else:
         listings = scraper.scrape(property_types=args.property_types, limit=args.limit)

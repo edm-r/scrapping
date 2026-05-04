@@ -1,27 +1,41 @@
 from __future__ import annotations
 
-import csv
 import asyncio
+import csv
 import json
+import random
 import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import cloudscraper
 from bs4 import BeautifulSoup
 from curl_cffi import requests as curl_requests
 
+try:
+    from fake_useragent import UserAgent
+except ImportError:  # pragma: no cover - optional dependency fallback.
+    UserAgent = None
+
 
 BASE_URL = "https://www.immoweb.be"
 DEFAULT_SOURCE_URL = f"{BASE_URL}/en"
 DEFAULT_SEARCH_URL = f"{BASE_URL}/en/search/apartment/for-rent"
+SUPPORTED_CHROME_IMPERSONATIONS = ("chrome136", "chrome135", "chrome134", "chrome133")
+WINDOW_CLASSIFIED_RE = re.compile(r"window\.classified\s*=\s*(\{.*?\});", re.DOTALL)
 
 
 class ScrapingBlockedError(RuntimeError):
     """Raised when Immoweb returns an anti-bot or captcha page."""
+
+
+@dataclass(slots=True)
+class RequestProfile:
+    impersonate: str
+    user_agent: str
 
 
 @dataclass(slots=True)
@@ -53,16 +67,74 @@ class Listing:
     customer_name: str | None
     image_url: str | None
     source_url: str
+    description: str | None = None
+    agency_email: str | None = None
+    agency_phone: str | None = None
+    agency_website: str | None = None
+    photo_count: int | None = None
+    photo_urls: list[str] | None = None
+    bathroom_count: int | None = None
+    toilet_count: int | None = None
+    parking_count_indoor: int | None = None
+    parking_count_outdoor: int | None = None
+    parking_count_closed_box: int | None = None
+    has_garden: bool | None = None
+    garden_surface: int | float | None = None
+    has_terrace: bool | None = None
+    terrace_surface: int | float | None = None
+    has_lift: bool | None = None
+    has_balcony: bool | None = None
+    has_double_glazing: bool | None = None
+    has_air_conditioning: bool | None = None
+    heating_type: str | None = None
+    kitchen_type: str | None = None
+
+
+class ProxyPool:
+    """Simple rotating proxy iterator backed by a string or newline-delimited file."""
+
+    def __init__(self, proxies: Iterable[str] | None = None) -> None:
+        unique_proxies: list[str] = []
+        for proxy in proxies or ():
+            value = proxy.strip()
+            if value and value not in unique_proxies:
+                unique_proxies.append(value)
+        self._proxies = unique_proxies
+        self._index = 0
+
+    @classmethod
+    def from_sources(
+        cls,
+        *,
+        primary_proxy: str | None = None,
+        proxy_list_file: str | Path | None = None,
+    ) -> ProxyPool:
+        proxies: list[str] = []
+        if primary_proxy:
+            proxies.append(primary_proxy)
+        if proxy_list_file:
+            for line in Path(proxy_list_file).read_text(encoding="utf-8").splitlines():
+                value = line.strip()
+                if value and not value.startswith("#"):
+                    proxies.append(value)
+        return cls(proxies)
+
+    def next_proxy(self) -> str | None:
+        if not self._proxies:
+            return None
+        proxy = self._proxies[self._index % len(self._proxies)]
+        self._index += 1
+        return proxy
+
+    def has_multiple(self) -> bool:
+        return len(self._proxies) > 1
+
+    def __len__(self) -> int:
+        return len(self._proxies)
 
 
 class ImmowebScraper:
-    """Scraper for public Immoweb listing snippets embedded in accessible pages.
-
-    Immoweb currently blocks direct search and classified detail pages from this
-    environment with Datadome. The home page remains accessible and embeds
-    complete JSON payloads for visible listing cards. This scraper extracts those
-    payloads, then filters them to rentals by default.
-    """
+    """Scraper for Immoweb search cards and classified detail pages."""
 
     def __init__(
         self,
@@ -74,10 +146,17 @@ class ImmowebScraper:
         self.source_url = source_url
         self.request_delay = request_delay
         self.timeout = timeout
-        self._curl_session = curl_requests.Session(impersonate="chrome136")
+        self.request_profile = self._build_request_profile()
+        self._curl_session = curl_requests.Session(
+            impersonate=self.request_profile.impersonate
+        )
         self._curl_session.headers.update(self._headers)
         self._cloudscraper = cloudscraper.create_scraper(
-            browser={"browser": "chrome", "platform": "darwin", "mobile": False}
+            browser={
+                "browser": "chrome",
+                "platform": self._platform_for_cloudscraper(self.request_profile.user_agent),
+                "mobile": False,
+            }
         )
         self._cloudscraper.headers.update(self._headers)
 
@@ -88,12 +167,95 @@ class ImmowebScraper:
             "accept-language": "en-US,en;q=0.9,fr;q=0.8",
             "cache-control": "no-cache",
             "referer": "https://www.google.com/",
-            "user-agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/136.0.0.0 Safari/537.36"
-            ),
+            "user-agent": self.request_profile.user_agent,
         }
+
+    @staticmethod
+    def _platform_for_cloudscraper(user_agent: str) -> str:
+        if "Windows" in user_agent:
+            return "windows"
+        if "Linux" in user_agent:
+            return "linux"
+        return "darwin"
+
+    @classmethod
+    def _build_request_profile(cls) -> RequestProfile:
+        supported_majors = {
+            int(value.removeprefix("chrome")): value
+            for value in SUPPORTED_CHROME_IMPERSONATIONS
+        }
+        candidates = cls._candidate_user_agents()
+        for candidate in candidates:
+            major = cls._extract_chrome_major(candidate)
+            if major in supported_majors:
+                return RequestProfile(
+                    impersonate=supported_majors[major],
+                    user_agent=candidate,
+                )
+
+        impersonate = random.choice(SUPPORTED_CHROME_IMPERSONATIONS)
+        major = int(impersonate.removeprefix("chrome"))
+        if candidates:
+            user_agent = cls._rewrite_chrome_major(candidates[0], major)
+        else:
+            user_agent = cls._fallback_user_agent(major)
+        return RequestProfile(impersonate=impersonate, user_agent=user_agent)
+
+    @staticmethod
+    def _candidate_user_agents() -> list[str]:
+        if UserAgent is None:
+            return []
+        try:
+            generator = UserAgent(browsers=["Chrome"], platforms="desktop")
+        except TypeError:
+            generator = UserAgent()
+        except Exception:
+            return []
+
+        seen: set[str] = set()
+        candidates: list[str] = []
+        for _ in range(6):
+            try:
+                value = generator.random
+            except Exception:
+                break
+            if isinstance(value, str) and "Chrome/" in value and value not in seen:
+                seen.add(value)
+                candidates.append(value)
+
+        try:
+            chrome_value = generator.chrome
+        except Exception:
+            chrome_value = None
+        if (
+            isinstance(chrome_value, str)
+            and "Chrome/" in chrome_value
+            and chrome_value not in seen
+        ):
+            candidates.append(chrome_value)
+
+        return candidates
+
+    @staticmethod
+    def _extract_chrome_major(user_agent: str) -> int | None:
+        match = re.search(r"Chrome/(\d+)\.", user_agent)
+        return int(match.group(1)) if match else None
+
+    @staticmethod
+    def _rewrite_chrome_major(user_agent: str, major: int) -> str:
+        return re.sub(r"Chrome/\d+\.", f"Chrome/{major}.", user_agent, count=1)
+
+    @staticmethod
+    def _fallback_user_agent(major: int) -> str:
+        fallback_templates = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            f"Chrome/{major}.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            f"Chrome/{major}.0.0.0 Safari/537.36",
+        )
+        return random.choice(fallback_templates)
 
     def fetch_html(self, url: str | None = None) -> str:
         """Fetch a page with curl_cffi first, then cloudscraper as fallback."""
@@ -146,15 +308,17 @@ class ImmowebScraper:
         limit: int | None = None,
     ) -> list[Listing]:
         html = self.fetch_html(self.source_url)
-        raw_listings = self.parse_embedded_classifieds(html)
+        raw_listings = self.parse_embedded_classifieds(html, self.source_url)
         allowed_types = {item.upper() for item in property_types}
         listings: list[Listing] = []
 
         for raw in raw_listings:
             listing = self.normalize_listing(raw)
-            if transaction_type and listing.transaction_type != transaction_type:
-                continue
-            if allowed_types and (listing.property_type or "").upper() not in allowed_types:
+            if not self._listing_matches(
+                listing,
+                transaction_type=transaction_type,
+                property_types=allowed_types,
+            ):
                 continue
             listings.append(listing)
             if limit and len(listings) >= limit:
@@ -171,14 +335,17 @@ class ImmowebScraper:
         wait_seconds: float = 10.0,
         browser_profile_dir: str | Path | None = None,
         proxy_server: str | None = None,
+        proxy_list_file: str | Path | None = None,
         manual_unblock_timeout: int = 0,
+        property_types: Iterable[str] = ("APARTMENT", "HOUSE"),
+        scrape_details: bool = False,
+        detail_concurrency: int = 2,
+        detail_wait_seconds: float | None = None,
+        checkpoint_csv_path: str | Path | None = None,
+        checkpoint_json_path: str | Path | None = None,
+        rotate_proxy_every_pages: int = 0,
     ) -> list[Listing]:
-        """Scrape paginated search results using a real browser.
-
-        Immoweb protects search URLs from plain HTTP clients. This method uses
-        nodriver to load the first page, follows the rendered "next" link, and
-        parses the server-rendered listing cards.
-        """
+        """Scrape paginated search results using a real browser."""
         return asyncio.run(
             self._scrape_search_pages_async(
                 search_url=search_url,
@@ -187,7 +354,15 @@ class ImmowebScraper:
                 wait_seconds=wait_seconds,
                 browser_profile_dir=browser_profile_dir,
                 proxy_server=proxy_server,
+                proxy_list_file=proxy_list_file,
                 manual_unblock_timeout=manual_unblock_timeout,
+                property_types=property_types,
+                scrape_details=scrape_details,
+                detail_concurrency=detail_concurrency,
+                detail_wait_seconds=detail_wait_seconds,
+                checkpoint_csv_path=checkpoint_csv_path,
+                checkpoint_json_path=checkpoint_json_path,
+                rotate_proxy_every_pages=rotate_proxy_every_pages,
             )
         )
 
@@ -200,10 +375,233 @@ class ImmowebScraper:
         wait_seconds: float,
         browser_profile_dir: str | Path | None,
         proxy_server: str | None,
+        proxy_list_file: str | Path | None,
+        manual_unblock_timeout: int,
+        property_types: Iterable[str],
+        scrape_details: bool,
+        detail_concurrency: int,
+        detail_wait_seconds: float | None,
+        checkpoint_csv_path: str | Path | None,
+        checkpoint_json_path: str | Path | None,
+        rotate_proxy_every_pages: int,
+    ) -> list[Listing]:
+        import nodriver as uc
+
+        proxy_pool = ProxyPool.from_sources(
+            primary_proxy=proxy_server,
+            proxy_list_file=proxy_list_file,
+        )
+        browser = await self._start_browser(
+            uc,
+            browser_profile_dir=browser_profile_dir,
+            proxy_server=proxy_pool.next_proxy(),
+        )
+        listings_by_id: dict[int, Listing] = {}
+        allowed_types = {item.upper() for item in property_types}
+        current_page = 1
+
+        try:
+            while current_page <= max_pages and len(listings_by_id) < max_items:
+                target_url = self._build_search_page_url(search_url, current_page)
+                page = await self._open_search_page(
+                    browser=browser,
+                    search_url=search_url,
+                    target_url=target_url,
+                    page_number=current_page,
+                    wait_seconds=wait_seconds,
+                )
+                await page.sleep(wait_seconds)
+                html = await page.get_content()
+
+                if self._is_blocked(html):
+                    if manual_unblock_timeout > 0:
+                        html = await self._wait_for_manual_unblock(
+                            page,
+                            timeout_seconds=manual_unblock_timeout,
+                        )
+                    if self._is_blocked(html) and len(proxy_pool) > 0:
+                        browser.stop()
+                        browser = await self._start_browser(
+                            uc,
+                            browser_profile_dir=browser_profile_dir,
+                            proxy_server=proxy_pool.next_proxy(),
+                        )
+                        page = await self._open_search_page(
+                            browser=browser,
+                            search_url=search_url,
+                            target_url=target_url,
+                            page_number=current_page,
+                            wait_seconds=wait_seconds,
+                        )
+                        await page.sleep(wait_seconds)
+                        html = await page.get_content()
+                    if self._is_blocked(html):
+                        raise ScrapingBlockedError(
+                            f"Immoweb blocked browser page {current_page}: {page.url}"
+                        )
+
+                for listing in self.parse_search_page(html, page.url):
+                    if not self._listing_matches(
+                        listing,
+                        transaction_type="FOR_RENT",
+                        property_types=allowed_types,
+                    ):
+                        continue
+                    listings_by_id.setdefault(listing.id, listing)
+                    if len(listings_by_id) >= max_items:
+                        break
+
+                self._save_checkpoint(
+                    listings_by_id,
+                    max_items=max_items,
+                    csv_path=checkpoint_csv_path,
+                    json_path=checkpoint_json_path,
+                )
+
+                if len(listings_by_id) >= max_items:
+                    break
+
+                if (
+                    rotate_proxy_every_pages > 0
+                    and proxy_pool.has_multiple()
+                    and current_page % rotate_proxy_every_pages == 0
+                ):
+                    browser.stop()
+                    browser = await self._start_browser(
+                        uc,
+                        browser_profile_dir=browser_profile_dir,
+                        proxy_server=proxy_pool.next_proxy(),
+                    )
+
+                current_page += 1
+
+            if scrape_details and listings_by_id:
+                enriched = await self._scrape_listing_details_async(
+                    browser=browser,
+                    urls=[
+                        listing.url
+                        for listing in list(listings_by_id.values())[:max_items]
+                        if listing.url
+                    ],
+                    wait_seconds=detail_wait_seconds or max(6.0, wait_seconds / 2),
+                    concurrency=detail_concurrency,
+                    manual_unblock_timeout=manual_unblock_timeout,
+                )
+                for listing in enriched:
+                    listings_by_id[listing.id] = listing
+                self._save_checkpoint(
+                    listings_by_id,
+                    max_items=max_items,
+                    csv_path=checkpoint_csv_path,
+                    json_path=checkpoint_json_path,
+                )
+
+            return list(listings_by_id.values())[:max_items]
+        finally:
+            browser.stop()
+
+    def scrape_listing_details(
+        self,
+        urls: Iterable[str],
+        *,
+        wait_seconds: float = 6.0,
+        concurrency: int = 2,
+        browser_profile_dir: str | Path | None = None,
+        proxy_server: str | None = None,
+        proxy_list_file: str | Path | None = None,
+        manual_unblock_timeout: int = 0,
+    ) -> list[Listing]:
+        """Visit classified pages and extract their full window.classified payload."""
+        return asyncio.run(
+            self._scrape_listing_details_entry_async(
+                urls=urls,
+                wait_seconds=wait_seconds,
+                concurrency=concurrency,
+                browser_profile_dir=browser_profile_dir,
+                proxy_server=proxy_server,
+                proxy_list_file=proxy_list_file,
+                manual_unblock_timeout=manual_unblock_timeout,
+            )
+        )
+
+    async def _scrape_listing_details_entry_async(
+        self,
+        *,
+        urls: Iterable[str],
+        wait_seconds: float,
+        concurrency: int,
+        browser_profile_dir: str | Path | None,
+        proxy_server: str | None,
+        proxy_list_file: str | Path | None,
         manual_unblock_timeout: int,
     ) -> list[Listing]:
         import nodriver as uc
 
+        proxy_pool = ProxyPool.from_sources(
+            primary_proxy=proxy_server,
+            proxy_list_file=proxy_list_file,
+        )
+        browser = await self._start_browser(
+            uc,
+            browser_profile_dir=browser_profile_dir,
+            proxy_server=proxy_pool.next_proxy(),
+        )
+        try:
+            return await self._scrape_listing_details_async(
+                browser=browser,
+                urls=urls,
+                wait_seconds=wait_seconds,
+                concurrency=concurrency,
+                manual_unblock_timeout=manual_unblock_timeout,
+            )
+        finally:
+            browser.stop()
+
+    async def _scrape_listing_details_async(
+        self,
+        *,
+        browser: Any,
+        urls: Iterable[str],
+        wait_seconds: float,
+        concurrency: int,
+        manual_unblock_timeout: int,
+    ) -> list[Listing]:
+        unique_urls = [url for url in dict.fromkeys(urls) if url]
+        semaphore = asyncio.Semaphore(max(1, concurrency))
+        detailed_by_id: dict[int, Listing] = {}
+
+        async def fetch_detail(url: str) -> None:
+            async with semaphore:
+                page = await browser.get(url, new_tab=True)
+                try:
+                    await page.sleep(wait_seconds)
+                    html = await page.get_content()
+                    if self._is_blocked(html) and manual_unblock_timeout > 0:
+                        html = await self._wait_for_manual_unblock(
+                            page,
+                            timeout_seconds=manual_unblock_timeout,
+                        )
+                    if self._is_blocked(html):
+                        return
+                    listing = self.parse_detail_page(html, url)
+                    if listing:
+                        detailed_by_id[listing.id] = listing
+                finally:
+                    try:
+                        await page.close()
+                    except Exception:  # noqa: BLE001 - cleanup must stay best effort.
+                        pass
+
+        await asyncio.gather(*(fetch_detail(url) for url in unique_urls))
+        return list(detailed_by_id.values())
+
+    async def _start_browser(
+        self,
+        uc_module: Any,
+        *,
+        browser_profile_dir: str | Path | None,
+        proxy_server: str | None,
+    ) -> Any:
         browser_args = [
             "--no-first-run",
             "--no-default-browser-check",
@@ -211,70 +609,45 @@ class ImmowebScraper:
         ]
         if proxy_server:
             browser_args.append(f"--proxy-server={proxy_server}")
+        profile_candidates = []
+        if browser_profile_dir:
+            profile_candidates.append(Path(browser_profile_dir).resolve())
+        profile_candidates.append(None)
+        last_error: Exception | None = None
 
-        browser = await uc.start(
-            headless=False,
-            sandbox=False,
-            lang="en-US",
-            user_data_dir=Path(browser_profile_dir).resolve()
-            if browser_profile_dir
-            else None,
-            browser_args=browser_args,
-        )
-        try:
-            page = await self._open_search_from_home(
+        for profile in profile_candidates:
+            try:
+                return await uc_module.start(
+                    headless=False,
+                    sandbox=False,
+                    lang="en-US",
+                    user_data_dir=profile,
+                    browser_args=browser_args,
+                )
+            except Exception as exc:  # noqa: BLE001 - nodriver startup is flaky.
+                last_error = exc
+                await asyncio.sleep(2)
+
+        if last_error:
+            raise last_error
+        raise RuntimeError("Unable to start browser")
+
+    async def _open_search_page(
+        self,
+        *,
+        browser: Any,
+        search_url: str,
+        target_url: str,
+        page_number: int,
+        wait_seconds: float,
+    ) -> Any:
+        if page_number == 1:
+            return await self._open_search_from_home(
                 browser=browser,
                 search_url=search_url,
                 wait_seconds=wait_seconds,
             )
-            listings_by_id: dict[int, Listing] = {}
-            current_page = 1
-
-            while current_page <= max_pages and len(listings_by_id) < max_items:
-                await page.sleep(wait_seconds)
-                html = await page.get_content()
-                if self._is_blocked(html):
-                    if current_page == 1:
-                        page = await self._open_search_from_home(
-                            browser=browser,
-                            search_url=search_url,
-                            wait_seconds=wait_seconds * 1.5,
-                        )
-                        await page.sleep(wait_seconds)
-                        html = await page.get_content()
-                    if self._is_blocked(html):
-                        if manual_unblock_timeout > 0:
-                            html = await self._wait_for_manual_unblock(
-                                page,
-                                timeout_seconds=manual_unblock_timeout,
-                            )
-                    if self._is_blocked(html):
-                        raise ScrapingBlockedError(
-                            f"Immoweb blocked browser page {current_page}: {page.url}"
-                        )
-
-                for listing in self.parse_search_page(html, page.url):
-                    listings_by_id.setdefault(listing.id, listing)
-                    if len(listings_by_id) >= max_items:
-                        break
-
-                if len(listings_by_id) >= max_items:
-                    break
-                next_clicked = await page.evaluate(
-                    """(() => {
-                        const link = document.querySelector('a.pagination__link--next');
-                        if (!link) return null;
-                        link.click();
-                        return link.href;
-                    })()"""
-                )
-                if not next_clicked:
-                    break
-                current_page += 1
-
-            return list(listings_by_id.values())[:max_items]
-        finally:
-            browser.stop()
+        return await browser.get(target_url)
 
     async def _open_search_from_home(
         self,
@@ -315,13 +688,74 @@ class ImmowebScraper:
             html = await page.get_content()
         return html
 
+    @staticmethod
+    def _build_search_page_url(search_url: str, page_number: int) -> str:
+        parts = urlparse(search_url)
+        query_pairs = dict(parse_qsl(parts.query, keep_blank_values=True))
+        if page_number <= 1:
+            query_pairs.pop("page", None)
+        else:
+            query_pairs["page"] = str(page_number)
+        return urlunparse(parts._replace(query=urlencode(query_pairs, doseq=True)))
+
+    @staticmethod
+    def _listing_matches(
+        listing: Listing,
+        *,
+        transaction_type: str | None,
+        property_types: set[str] | None,
+    ) -> bool:
+        if transaction_type and listing.transaction_type != transaction_type:
+            return False
+        if property_types and (listing.property_type or "").upper() not in property_types:
+            return False
+        return True
+
+    def _save_checkpoint(
+        self,
+        listings_by_id: dict[int, Listing],
+        *,
+        max_items: int,
+        csv_path: str | Path | None,
+        json_path: str | Path | None,
+    ) -> None:
+        if not csv_path and not json_path:
+            return
+        snapshot = list(listings_by_id.values())[:max_items]
+        if csv_path:
+            save_listings_csv(snapshot, csv_path)
+        if json_path:
+            save_listings_json(snapshot, json_path)
+
     def parse_search_page(self, html: str, source_url: str) -> list[Listing]:
-        raw_listings = self.parse_embedded_classifieds(html)
+        raw_listings = self.parse_embedded_classifieds(html, source_url)
         if raw_listings:
             return [self.normalize_listing(raw) for raw in raw_listings]
         return self.parse_result_cards(html, source_url)
 
-    def parse_embedded_classifieds(self, html: str) -> list[dict[str, Any]]:
+    def parse_detail_page(self, html: str, source_url: str) -> Listing | None:
+        payload = self.parse_window_classified(html)
+        if not payload:
+            return None
+        payload["_url"] = payload.get("_url") or source_url
+        payload["_source_url"] = source_url
+        return self.normalize_listing(payload)
+
+    @staticmethod
+    def parse_window_classified(html: str) -> dict[str, Any] | None:
+        match = WINDOW_CLASSIFIED_RE.search(html)
+        if not match:
+            return None
+        try:
+            return json.loads(match.group(1))
+        except json.JSONDecodeError:
+            return None
+
+    def parse_embedded_classifieds(
+        self,
+        html: str,
+        source_url: str | None = None,
+    ) -> list[dict[str, Any]]:
         soup = BeautifulSoup(html, "lxml")
         classified_nodes = soup.find_all("iw-classified-item-bookmark")
         listings: list[dict[str, Any]] = []
@@ -340,6 +774,7 @@ class ImmowebScraper:
                 continue
             seen_ids.add(listing_id)
             payload["_url"] = self._find_card_url(node, listing_id)
+            payload["_source_url"] = source_url or self.source_url
             listings.append(payload)
 
         return listings
@@ -467,27 +902,40 @@ class ImmowebScraper:
     def _property_type_from_subtype(subtype: str | None) -> str | None:
         if not subtype:
             return None
+        normalized = subtype.upper()
         apartment_subtypes = {
             "APARTMENT",
+            "ASSISTED_LIVING",
             "DUPLEX",
             "FLAT_STUDIO",
             "GROUND_FLOOR",
             "KOT",
+            "LOFT",
+            "NEW_REAL_ESTATE_PROJECT_APARTMENTS",
             "PENTHOUSE",
+            "SERVICE_FLAT",
+            "STUDIO",
             "TRIPLEX",
         }
         house_subtypes = {
+            "BUNGALOW",
+            "CASTLE",
+            "CHALET",
+            "COUNTRY_COTTAGE",
+            "EXCEPTIONAL_PROPERTY",
+            "FARMHOUSE",
             "HOUSE",
             "MANSION",
             "MIXED_USE_BUILDING",
+            "NEW_REAL_ESTATE_PROJECT_HOUSES",
             "TOWN_HOUSE",
             "VILLA",
         }
-        if subtype in apartment_subtypes:
+        if normalized in apartment_subtypes or "APARTMENT" in normalized:
             return "APARTMENT"
-        if subtype in house_subtypes:
+        if normalized in house_subtypes or normalized.endswith("HOUSE"):
             return "HOUSE"
-        return subtype
+        return normalized
 
     @staticmethod
     def _extract_background_image(article: Any) -> str | None:
@@ -508,14 +956,16 @@ class ImmowebScraper:
         building = prop.get("building") or {}
         energy = prop.get("energy") or {}
         customers = raw.get("customers") or []
+        first_customer = customers[0] if customers else {}
         pictures = ((raw.get("media") or {}).get("pictures") or [])
+        kitchen = prop.get("kitchen") or {}
 
         return Listing(
             id=int(raw["id"]),
             url=raw.get("_url") or self._build_listing_url(raw),
             title=prop.get("title") or self._title_from_property(prop),
             transaction_type=transaction.get("type"),
-            property_type=prop.get("type"),
+            property_type=prop.get("type") or self._property_type_from_subtype(prop.get("subtype")),
             property_subtype=prop.get("subtype"),
             price=price.get("mainValue") or rental.get("monthlyRentalPrice"),
             charges=price.get("additionalValue") or prop.get("monthlyCosts"),
@@ -539,7 +989,28 @@ class ImmowebScraper:
             last_modification_date=publication.get("lastModificationDate"),
             customer_name=self._first_customer_name(customers),
             image_url=self._first_image_url(pictures),
-            source_url=self.source_url,
+            source_url=raw.get("_source_url") or raw.get("_url") or self.source_url,
+            description=self._listing_description(prop),
+            agency_email=first_customer.get("email"),
+            agency_phone=first_customer.get("phoneNumber") or first_customer.get("mobileNumber"),
+            agency_website=first_customer.get("website"),
+            photo_count=len(pictures) or None,
+            photo_urls=self._picture_urls(pictures),
+            bathroom_count=prop.get("bathroomCount"),
+            toilet_count=prop.get("toiletCount"),
+            parking_count_indoor=prop.get("parkingCountIndoor"),
+            parking_count_outdoor=prop.get("parkingCountOutdoor"),
+            parking_count_closed_box=prop.get("parkingCountClosedBox"),
+            has_garden=prop.get("hasGarden"),
+            garden_surface=prop.get("gardenSurface"),
+            has_terrace=prop.get("hasTerrace"),
+            terrace_surface=prop.get("terraceSurface"),
+            has_lift=prop.get("hasLift"),
+            has_balcony=prop.get("hasBalcony"),
+            has_double_glazing=energy.get("hasDoubleGlazing"),
+            has_air_conditioning=prop.get("hasAirConditioning"),
+            heating_type=energy.get("heatingType"),
+            kitchen_type=kitchen.get("type"),
         )
 
     @staticmethod
@@ -550,6 +1021,24 @@ class ImmowebScraper:
             return f"{subtype.replace('_', ' ').title()} in {locality}"
         if subtype:
             return subtype.replace("_", " ").title()
+        return None
+
+    @staticmethod
+    def _listing_description(prop: dict[str, Any]) -> str | None:
+        description = prop.get("description")
+        if isinstance(description, str) and description.strip():
+            return description.strip()
+        if isinstance(description, dict):
+            for language in ("en", "fr", "nl"):
+                value = description.get(language)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+        alternatives = prop.get("alternativeDescriptions") or {}
+        if isinstance(alternatives, dict):
+            for language in ("en", "fr", "nl"):
+                value = alternatives.get(language)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
         return None
 
     @staticmethod
@@ -568,10 +1057,21 @@ class ImmowebScraper:
     @staticmethod
     def _first_image_url(pictures: list[dict[str, Any]]) -> str | None:
         for picture in pictures:
-            for key in ("largeUrl", "mediumUrl", "smallUrl"):
+            for key in ("extralargeUrl", "largeUrl", "mediumUrl", "smallUrl"):
                 if picture.get(key):
                     return picture[key]
         return None
+
+    @staticmethod
+    def _picture_urls(pictures: list[dict[str, Any]]) -> list[str] | None:
+        urls: list[str] = []
+        for picture in pictures:
+            for key in ("extralargeUrl", "largeUrl", "mediumUrl", "smallUrl"):
+                value = picture.get(key)
+                if value and value not in urls:
+                    urls.append(value)
+                    break
+        return urls or None
 
     @staticmethod
     def _build_listing_url(raw: dict[str, Any]) -> str | None:
@@ -595,7 +1095,7 @@ class ImmowebScraper:
 def save_listings_csv(listings: list[Listing], output_path: str | Path) -> Path:
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    rows = [asdict(listing) for listing in listings]
+    rows = [_csv_ready_row(asdict(listing)) for listing in listings]
     if not rows:
         path.write_text("", encoding="utf-8")
         return path
@@ -614,3 +1114,13 @@ def save_listings_json(listings: list[Listing], output_path: str | Path) -> Path
         encoding="utf-8",
     )
     return path
+
+
+def _csv_ready_row(row: dict[str, Any]) -> dict[str, Any]:
+    serialized: dict[str, Any] = {}
+    for key, value in row.items():
+        if isinstance(value, (list, dict)):
+            serialized[key] = json.dumps(value, ensure_ascii=False)
+        else:
+            serialized[key] = value
+    return serialized

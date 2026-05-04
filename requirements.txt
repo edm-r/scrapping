@@ -1,6 +1,7 @@
 beautifulsoup4==4.14.3
 cloudscraper==1.2.71
 curl_cffi==0.15.0
+fake-useragent==2.2.0
 lxml==6.1.0
 nodriver==0.48.1
 pandas==3.0.2
